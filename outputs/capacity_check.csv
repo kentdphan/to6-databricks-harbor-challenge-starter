@@ -1,0 +1,4 @@
+batch,run_id,batch_size,capacity,capacity_threshold_score,n_above_cut,n_equal_cut,n_flagged,n_flagged_from_export
+2023 holdout (logreg_balanced),2df82e682340428395067ab654982016,1000,40,0.8583741735148802,39,1,40,40
+2023 holdout (tree_depth4_balanced),8af06cafdd5348888a93dfd9ced6e303,1000,40,0.904,35,16,40,40
+2024 new (logreg_balanced),2df82e682340428395067ab654982016,500,20,0.8647878687055504,19,1,20,20

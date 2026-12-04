@@ -1,0 +1,4 @@
+dataset,rows,n_features,features,nulls_after_preparation,withholding_missing_1,withholding_missing_0,change,change_rate
+train 2020-2022,2000,8,"wages_amt,wages_prior_year_amt,agi_amt,deduction_amt,total_tax_amt,withholding_amt,prior_year_amended,withholding_missing",0,157,1843,192.0,0.096
+holdout 2023,1000,8,"wages_amt,wages_prior_year_amt,agi_amt,deduction_amt,total_tax_amt,withholding_amt,prior_year_amended,withholding_missing",0,100,900,95.0,0.095
+new 2024,500,8,"wages_amt,wages_prior_year_amt,agi_amt,deduction_amt,total_tax_amt,withholding_amt,prior_year_amended,withholding_missing",0,49,451,,

@@ -250,6 +250,32 @@ print(f"withholding_missing counts (2024):  {X_2024['withholding_missing'].value
 
 # COMMAND ----------
 
+# DBTITLE 1,1-2. Export outcome 1 and 2 results to outputs/
+# Write the results of outcomes 1 and 2 from this execution to outputs/ (small, made-up data only).
+OUTPUTS.mkdir(exist_ok=True)
+
+# Outcome 1: label counts per tax year and the baseline check table.
+label_counts.to_csv(OUTPUTS / "label_counts.csv", index=False)
+baseline_check.to_csv(OUTPUTS / "baseline_check.csv", index=False)
+
+# Outcome 2: the features kept and the prepared feature tables' shape, label rate and withholding indicator.
+feature_check = pd.DataFrame([
+    {"dataset": name, "rows": len(X), "n_features": X.shape[1], "features": ",".join(X.columns),
+     "nulls_after_preparation": int(X.isna().sum().sum()),
+     "withholding_missing_1": int((X["withholding_missing"] == 1).sum()),
+     "withholding_missing_0": int((X["withholding_missing"] == 0).sum()),
+     "change": int(y.sum()) if y is not None else None,
+     "change_rate": round(float(y.mean()), 4) if y is not None else None}
+    for name, X, y in [("train 2020-2022", X_train, y_train), ("holdout 2023", X_hold, y_hold), ("new 2024", X_2024, None)]
+])
+feature_check.to_csv(OUTPUTS / "feature_check.csv", index=False)
+
+for f in ("label_counts.csv", "baseline_check.csv", "feature_check.csv"):
+    print(f"Wrote {OUTPUTS / f}: {len(pd.read_csv(OUTPUTS / f))} rows")
+display(feature_check)
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 3. Train and record two candidates
 # MAGIC See CHALLENGE.md, outcome 3, and rules 5 and 6.
@@ -257,7 +283,90 @@ print(f"withholding_missing counts (2024):  {X_2024['withholding_missing'].value
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,3. Train and log two candidates
+import math
+import logging
+import numpy as np
+import mlflow
+import sklearn
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.metrics import confusion_matrix, precision_score, recall_score, accuracy_score, roc_auc_score
+
+SEED = 42
+CAPACITY_PER_100 = 4
+# Serverless cannot resolve MLflow's optional notebook-context tags; the run is logged anyway, so silence that warning.
+logging.getLogger("mlflow.tracking.context.registry").setLevel(logging.ERROR)
+mlflow.set_experiment(EXPERIMENT)
+
+# Fixed row order (by return_id) so every rerun fits and scores identical data.
+train_pdf = train_feat.select(["return_id", "label"] + FEATURE_COLS).toPandas().sort_values("return_id").reset_index(drop=True)
+hold_pdf = hold_feat.select(["return_id", "label"] + FEATURE_COLS).toPandas().sort_values("return_id").reset_index(drop=True)
+Xtr, ytr = train_pdf[FEATURE_COLS], train_pdf["label"].astype(int)   # 2020-2022 only (rule 5)
+Xho, yho = hold_pdf[FEATURE_COLS], hold_pdf["label"].astype(int)     # 2023 closed: judged only, never fitted
+
+
+def capacity_flags(return_ids, scores, per_100=CAPACITY_PER_100):
+    """Rule 7: flag at most per_100 of every 100 scored. Order by score desc; ties at the cut by return_id asc."""
+    k = math.floor(len(scores) * per_100 / 100)
+    order = pd.DataFrame({"return_id": np.asarray(return_ids), "score": np.asarray(scores)}) \
+        .sort_values(["score", "return_id"], ascending=[False, True], kind="mergesort")
+    cut = order["score"].iloc[k - 1]                       # capacity threshold = score of the k-th return
+    chosen = set(order["return_id"].iloc[:k])
+    flags = np.array([1 if r in chosen else 0 for r in return_ids])
+    info = {"batch_size": len(scores), "capacity": k, "capacity_threshold_score": float(cut),
+            "n_above_cut": int((np.asarray(scores) > cut).sum()),
+            "n_equal_cut": int((np.asarray(scores) == cut).sum()), "n_flagged": int(flags.sum())}
+    return flags, info
+
+
+# Two candidates of different model types (rule 6). Balanced class weights because change is ~9.6%.
+candidates = {
+    "logreg_balanced": Pipeline([
+        ("scale", StandardScaler()),
+        ("model", LogisticRegression(class_weight="balanced", max_iter=1000, random_state=SEED)),
+    ]),
+    "tree_depth4_balanced": DecisionTreeClassifier(max_depth=4, min_samples_leaf=20,
+                                                   class_weight="balanced", random_state=SEED),
+}
+
+fitted, hold_scores, hold_flags, run_ids, summary = {}, {}, {}, {}, []
+for name, est in candidates.items():
+    with mlflow.start_run(run_name=name) as run:
+        est.fit(Xtr, ytr)
+        score = est.predict_proba(Xho)[:, 1]
+        flags, info = capacity_flags(hold_pdf["return_id"].values, score)
+        tn, fp, fn, tp = confusion_matrix(yho, flags, labels=[0, 1]).ravel()
+        inner = est.named_steps["model"] if isinstance(est, Pipeline) else est
+        mlflow.log_params({
+            "model_type": type(inner).__name__,
+            **{f"model.{k}": v for k, v in inner.get_params().items() if k in
+               ("C", "max_iter", "max_depth", "min_samples_leaf", "class_weight", "random_state")},
+            "features": ",".join(FEATURE_COLS),
+            "split.train_years": "2020-2022", "split.eval_year": "2023",
+            "split.train_rows": len(Xtr), "split.eval_rows": len(Xho),
+            "input.closed_version": CLOSED_VERSION, "input.new_version": NEW_VERSION,
+            "measure.policy": f"top {CAPACITY_PER_100} per 100 by score; ties by return_id asc",
+            "sklearn_version": sklearn.__version__,
+        })
+        metrics = {"tn": tn, "fp": fp, "fn": fn, "tp": tp,
+                   "precision": precision_score(yho, flags, zero_division=0),
+                   "recall": recall_score(yho, flags, zero_division=0),
+                   "accuracy": accuracy_score(yho, flags), "baseline_accuracy": BASELINE_ACCURACY,
+                   "roc_auc": roc_auc_score(yho, score),
+                   **{k: v for k, v in info.items() if k != "batch_size"}}
+        mlflow.log_metrics({k: float(v) for k, v in metrics.items()})
+        run_ids[name] = run.info.run_id
+    fitted[name], hold_scores[name], hold_flags[name] = est, score, flags
+    summary.append({"run_name": name, "run_id": run.info.run_id, **info})
+
+# Sanity: flags never exceed capacity, and confusion counts cover every eligible 2023 return.
+for name in candidates:
+    assert hold_flags[name].sum() <= math.floor(len(yho) * CAPACITY_PER_100 / 100)
+display(pd.DataFrame(summary))
+print("Run IDs from this execution:", run_ids)
 
 # COMMAND ----------
 
@@ -284,13 +393,125 @@ def export_candidate_runs(first_run_id, second_run_id):
 
 # COMMAND ----------
 
+# DBTITLE 1,3. Export runs and compare from MLflow
+# Write outputs/runs.csv from this execution's two runs, then compare the candidates from what MLflow recorded.
+export_candidate_runs(run_ids["logreg_balanced"], run_ids["tree_depth4_balanced"])
+runs_csv = pd.read_csv(OUTPUTS / "runs.csv")
+
+required = [f"metrics.{m}" for m in ("tn", "fp", "fn", "tp", "precision", "recall")]
+assert set(runs_csv["run_id"]) == set(run_ids.values()), "runs.csv does not hold this execution's runs"
+assert all(c in runs_csv.columns for c in required), "a required metric is missing"
+assert not runs_csv.astype(str).apply(lambda s: s.str.contains(workspace_user, regex=False)).any().any(), "user name leaked"
+
+compare = runs_csv[["run_name", "run_id", "params.model_type"] + required +
+                   ["metrics.accuracy", "metrics.baseline_accuracy", "metrics.roc_auc",
+                    "metrics.capacity_threshold_score", "metrics.n_above_cut", "metrics.n_equal_cut", "metrics.n_flagged"]].copy()
+compare["beats_baseline_accuracy"] = compare["metrics.accuracy"] > compare["metrics.baseline_accuracy"]
+display(compare)
+print(f"Wrote {OUTPUTS / 'runs.csv'}: {len(runs_csv)} rows, {runs_csv.shape[1]} columns")
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,4. Confusion counts, threshold choice, 2024 list and exports
+# ── 4a. Each candidate's right and wrong predictions on the eligible 2023 returns (final flags from section 3) ──
+conf_rows = []
+for name in candidates:
+    f, y = hold_flags[name], yho.values
+    tp = int(((f == 1) & (y == 1)).sum()); fp = int(((f == 1) & (y == 0)).sum())
+    fn = int(((f == 0) & (y == 1)).sum()); tn = int(((f == 0) & (y == 0)).sum())
+    conf_rows.append({"candidate": name, "run_id": run_ids[name], "scored": len(y), "flagged": int(f.sum()),
+                      "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+                      "precision": tp / (tp + fp) if tp + fp else 0.0, "recall": tp / (tp + fn),
+                      "roc_auc": roc_auc_score(yho, hold_scores[name])})
+confusion_2023 = pd.DataFrame(conf_rows)
+# Cross-check against what MLflow recorded for the same runs.
+for _, r in confusion_2023.iterrows():
+    m = runs_csv.set_index("run_name").loc[r["candidate"]]
+    assert all(int(m[f"metrics.{k}"]) == r[k] for k in ("tp", "fp", "fn", "tn")), "notebook and MLflow disagree"
+display(confusion_2023)
+
+# ── 4b. How a stricter (shorter) cutoff would change the errors, on 2023 (evidence for the threshold choice) ──
+k_cap = math.floor(len(yho) * CAPACITY_PER_100 / 100)
+sweep = []
+for name in candidates:
+    s, rid = hold_scores[name], hold_pdf["return_id"].values
+    order = np.lexsort((rid, -s))                      # score desc, ties by return_id asc (same rule as capacity_flags)
+    for k in range(5, k_cap + 1, 5):
+        sel = np.zeros(len(s), int); sel[order[:k]] = 1
+        tp = int(((sel == 1) & (yho.values == 1)).sum())
+        sweep.append({"candidate": name, "list_length": k, "cut_score": float(s[order[k - 1]]),
+                      "tp": tp, "fp": k - tp, "fn": int(yho.sum()) - tp,
+                      "precision": tp / k, "recall": tp / int(yho.sum())})
+cutoff_sweep = pd.DataFrame(sweep)
+display(cutoff_sweep)
+
+# ── 4c. Decision (see the markdown cell below): a missed change costs this group more, so use the full capacity ──
+CHOSEN = "logreg_balanced"
+chosen_model, chosen_run_id = fitted[CHOSEN], run_ids[CHOSEN]
+
+# ── 4d. Score the 2024 returns with the chosen candidate and read the list at capacity (rule 7) ──
+new_pdf = X_2024[FEATURE_COLS].sort_index()            # indexed by return_id; fixed order
+score_2024 = chosen_model.predict_proba(new_pdf)[:, 1]
+flags_2024, info_2024 = capacity_flags(new_pdf.index.values, score_2024)
+new_list = (pd.DataFrame({"return_id": new_pdf.index.values, "change_score": score_2024, "selected": flags_2024})
+            .sort_values(["change_score", "return_id"], ascending=[False, True], kind="mergesort")
+            .reset_index(drop=True))
+assert len(new_list) == 500 and new_list["selected"].sum() == info_2024["capacity"] == 20
+assert new_list["selected"].iloc[:20].all() and not new_list["selected"].iloc[20:].any()
+
+# ── 4e. Check table: batch size, capacity cutoff, strictly above, equal, actually flagged ──
+hold_info = {name: capacity_flags(hold_pdf["return_id"].values, hold_scores[name])[1] for name in candidates}
+check_table = pd.DataFrame(
+    [{"batch": f"2023 holdout ({n})", "run_id": run_ids[n], **hold_info[n],
+      "n_flagged_from_export": int(hold_flags[n].sum())} for n in candidates] +
+    [{"batch": f"2024 new ({CHOSEN})", "run_id": chosen_run_id, **info_2024,
+      "n_flagged_from_export": int(new_list["selected"].sum())}])
+display(check_table)
+
+# ── 4f. Exports, written straight from the arrays used to evaluate and serve, at full precision ──
+holdout_predictions = pd.concat([
+    pd.DataFrame({"run_id": run_ids[n], "return_id": hold_pdf["return_id"].values,
+                  "change_score": hold_scores[n], "selected": hold_flags[n].astype(int),
+                  "actual_change": yho.values.astype(int)}) for n in candidates], ignore_index=True)
+holdout_predictions.to_csv(OUTPUTS / "holdout_predictions.csv", index=False, float_format="%.17g")
+new_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False, float_format="%.17g")
+check_table.to_csv(OUTPUTS / "capacity_check.csv", index=False)
+confusion_2023.to_csv(OUTPUTS / "confusion_2023.csv", index=False)
+cutoff_sweep.to_csv(OUTPUTS / "cutoff_sweep_2023.csv", index=False)
+
+# Re-read the holdout export and recompute the counts from it, by run_id.
+hp = pd.read_csv(OUTPUTS / "holdout_predictions.csv")
+for n in candidates:
+    d = hp[hp.run_id == run_ids[n]]
+    assert len(d) == 1000 and d.selected.sum() == 40
+    assert int(((d.selected == 1) & (d.actual_change == 1)).sum()) == int(confusion_2023.set_index("candidate").loc[n, "tp"])
+print(f"Chosen: {CHOSEN}  run_id={chosen_run_id}")
+print(f"2024 list: {int(new_list.selected.sum())} of {len(new_list)} returns; capacity cut score {info_2024['capacity_threshold_score']:.6f}")
+display(new_list[new_list.selected == 1])
+
+# COMMAND ----------
+
+# DBTITLE 1,4. Findings: which error costs more, and the list
+# MAGIC %md
+# MAGIC ### 4. Which error costs this group more, and the list
+# MAGIC
+# MAGIC **Draft for you to rewrite in your own words (the challenge asks that this reason be yours):**
+# MAGIC
+# MAGIC *For Harbor, a missed change costs more than a no-change examination: its examiner hours are already set at 4 returns per 100, so filling that capacity spends no extra hours, while a return that would have changed and is never opened leaves the tax as filed for good and counts as a miss in the director's yearly report. A no-change exam costs a bounded six hours and some letters.*
+# MAGIC
+# MAGIC **What that sentence points to.** Use the full capacity, not a shorter list. On 2023 (1,000 closed returns, 95 with a change, capacity 40), both candidates get the same results at the capacity cut: TP 20, FP 20, FN 75, TN 885, precision 0.50, recall 0.21. A shorter list never lowers FN. It only moves returns from the list into the missed group (for logreg, 15 returns gives FN 85 against 75), which is the error we weigh more. See `cutoff_sweep`.
+# MAGIC
+# MAGIC **Candidate.** `logreg_balanced`. It ties the tree at the cut, ranks better across all returns (ROC AUC 0.80 vs 0.76), and its cut is clean: 39 returns sit above the capacity score and 1 sits at it. The tree has 16 returns tied at its cut, so a tie rule would choose a quarter of its list rather than the model.
+# MAGIC
+# MAGIC **Threshold and ties.** The threshold is the score of the 20th of the 500 returns in 2024 (the 40th of 1,000 in 2023). Returns are ordered by score, highest first. When returns share the score at the cut, the lower `return_id` is listed first, so the list never goes over capacity. If returns tie at the cut, the group can choose between them by hand. The rule only fixes the order.
+# MAGIC
+# MAGIC A score only says which return an examiner opens first. Whether anyone opens it, and whether it is examined, is the examiner's decision.
 
 # COMMAND ----------
 

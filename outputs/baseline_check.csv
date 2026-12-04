@@ -1,0 +1,3 @@
+step,tax_years,eligible_rows,change,no_change,result
+learn majority class,2020-2022,2000,192,1808,majority = no change
+measure baseline accuracy,2023,1000,95,905,accuracy = 905/1000 = 0.9050
