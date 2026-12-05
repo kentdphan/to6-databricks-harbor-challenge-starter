@@ -1,0 +1,9 @@
+feature,value,push,train_median
+agi_amt,19230.0,1.271,63670.0
+wages_amt,16100.0,1.131,55215.0
+deduction_amt,48530.0,1.126,23330.0
+total_tax_amt,0.0,0.371,4585.0
+prior_year_amended,1.0,0.355,0.0
+wages_prior_year_amt,63680.0,0.071,57440.0
+withholding_missing,0.0,-0.065,0.0
+withholding_amt,1700.0,0.022,5435.0

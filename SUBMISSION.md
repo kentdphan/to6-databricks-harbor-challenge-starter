@@ -55,7 +55,23 @@ and to run) and the harm of a wrong answer, and who checks the output.
 
 ### The cover-sheet summary
 
+<!-- DRAFT: rewrite in your own words before submitting. -->
+**Choice: prompting** a language model hosted in the governed workspace, used only to write a draft.
+
+- **Labelled data:** none. Harbor keeps no past summaries marked good or bad, so there is nothing to train a summarizer on or to measure one against. Building that set would take examiner hours the group doesn't have.
+- **Cost:** low to build (a prompt and a small set of cases reviewed once) and a short model call for each case to run.
+- **Harm of a wrong summary:** high, and easy to miss. A summary can misstate an amount, leave out a fact or read like a finding about the taxpayer. On the cover sheet, it shapes how the case is read. So the prompt uses only the case's own fields, with no name, address or `filer_zip`. It must state amounts as filed and must not judge the taxpayer. It runs only inside the workspace, never on a public tool, and no credentials go into the prompt.
+- **Who checks:** the examiner assigned to the case corrects and approves every draft before it goes on the cover sheet, and the group lead spot-checks a sample. Approved summaries become labelled examples for a later review of this choice.
+
 ### Letters about paying over time, sent to one of three teams
+
+<!-- DRAFT: rewrite in your own words before submitting. -->
+**Choice: a trained model** (a text classifier with three classes).
+
+- **Labelled data:** 6,000 past letters, each marked with the team that answered it. That label is the correct team, so it already reflects any forwarding. Check each team's share before training.
+- **Cost:** low to build, because the labels already exist and a simple model such as TF-IDF with logistic regression is enough. Close to zero to run for about 40 letters a week. Prompting would cost a model call on every letter, could answer differently on two runs of the same letter, and would send taxpayer letters to a language model for no gain. Train on older letters and judge on the latest period. Compare accuracy with always choosing the busiest team, and report a confusion table for the three teams.
+- **Harm of a wrong team:** low and recoverable. The letter waits until the wrong team forwards it. It causes a delay. Nothing is lost and no decision is made. So most letters can be routed automatically.
+- **Who checks:** the mail room routes by hand any letter the model is unsure about. The receiving team forwards a misrouted letter and records the correct team, and the mail-room lead reviews the misroute rate each month. Retrain if a team's remit changes.
 
 ## Files and limits
 

@@ -589,7 +589,74 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,5. Top-return pushes and group selection rates on 2023
+# ── 5a. What moved the score of the return at the top of the 2024 list (chosen candidate) ──
+top_return_id = new_list.loc[0, "return_id"]
+assert new_list.loc[0, "selected"] == 1
+print(f"Top of the 2024 list: {top_return_id}, score {new_list.loc[0, 'change_score']:.4f} ({CHOSEN}, run {chosen_run_id})")
+top_pushes = pushes(chosen_model, Xtr, X_2024.loc[[top_return_id], Xtr.columns])
+# Reference: the 2020-2022 training medians, so the explanation can say 'higher/lower than a typical return'.
+top_pushes["train_median"] = top_pushes["feature"].map(Xtr.median())
+# Check: the pushes add up to the model's log-odds less the reference log-odds.
+row_logit = chosen_model.decision_function(X_2024.loc[[top_return_id], Xtr.columns])[0]
+print(f"Model log-odds {row_logit:.3f}; sum of pushes {top_pushes['push'].sum():.3f} (difference = reference value)")
+display(top_pushes)
+
+# ── 5b. Share of each synthetic group's 2023 returns the chosen candidate's list takes ──
+# synthetic_group is joined only here, for the group question (rule 3); it never entered the model.
+groups_2023 = hold_feat.select("return_id", "synthetic_group").toPandas()
+group_df = pd.DataFrame({"return_id": hold_pdf["return_id"].values,
+                         "selected": hold_flags[CHOSEN].astype(int),
+                         "actual_change": yho.values.astype(int)}).merge(groups_2023, on="return_id", how="left", validate="1:1")
+assert group_df["synthetic_group"].notna().all() and len(group_df) == 1000 and group_df["selected"].sum() == 40
+
+group_rates = (group_df.groupby("synthetic_group")
+               .agg(scored=("return_id", "size"), selected=("selected", "sum"),
+                    actual_change=("actual_change", "sum"),
+                    selected_and_change=("selected", lambda s: int((s & group_df.loc[s.index, "actual_change"]).sum())))
+               .reset_index())
+group_rates["selection_rate"] = group_rates["selected"] / group_rates["scored"]
+group_rates["change_rate"] = group_rates["actual_change"] / group_rates["scored"]
+group_rates["precision_in_group"] = group_rates["selected_and_change"] / group_rates["selected"].where(group_rates["selected"] > 0)
+group_rates["recall_in_group"] = group_rates["selected_and_change"] / group_rates["actual_change"]
+group_rates.insert(0, "run_id", chosen_run_id)
+gap_pp = 100 * (group_rates["selection_rate"].max() - group_rates["selection_rate"].min())
+print(f"Selection-rate gap (higher minus lower): {gap_pp:.1f} percentage points")
+display(group_rates)
+
+# Where each group's scores sit: is the gap driven by the features the model uses?
+feat_by_group = (hold_pdf[["return_id"] + FEATURE_COLS].merge(groups_2023, on="return_id")
+                 .groupby("synthetic_group")[FEATURE_COLS].median().T)
+display(feat_by_group)
+
+top_pushes.to_csv(OUTPUTS / "top_return_pushes.csv", index=False)
+group_rates.to_csv(OUTPUTS / "group_selection_2023.csv", index=False)
+print("Wrote top_return_pushes.csv and group_selection_2023.csv")
+
+# COMMAND ----------
+
+# DBTITLE 1,5. Findings: top return and the two groups
+# MAGIC %md
+# MAGIC ### 5. Why the top return is on the list, and how the list falls on groups A and B
+# MAGIC
+# MAGIC *Draft for you to rewrite in your own words.*
+# MAGIC
+# MAGIC **Top of the 2024 list: `HN-2024-0429`** (score 0.977, `logreg_balanced`, run `2df82e682340428395067ab654982016`). Pushes are in log-odds; all large pushes point up.
+# MAGIC
+# MAGIC > Most of this return's score comes from its low reported income: AGI of 19,230 and wages of 16,100, against a typical 63,670 and 55,215 in past returns. A deduction of 48,530 (typical 23,330), no total tax, and an amended return the year before add to that. These amounts only set the order in which an examiner opens the return; they are not a finding about the taxpayer, and the examiner decides whether to open it.
+# MAGIC
+# MAGIC Smaller pushes: wages on the prior-year return (63,680), +0.07; withholding reported (1,700), almost none. The pushes sum to 4.28 log-odds above the reference value.
+# MAGIC
+# MAGIC **Groups on the 2023 holdout** (chosen candidate's final flags, the same 1,000 closed returns as outcome 4):
+# MAGIC
+# MAGIC | Group | Closed returns scored | On list | Share on list | Changes found / on list | Changes found / all changes |
+# MAGIC |---|---|---|---|---|---|
+# MAGIC | A | 663 | 26 | 3.92% | 16 / 26 (62%) | 16 / 65 (25%) |
+# MAGIC | B | 337 | 14 | 4.15% | 4 / 14 (29%) | 4 / 30 (13%) |
+# MAGIC
+# MAGIC **The gap.** The list takes B's returns at a rate 0.2 percentage points above A's (4.15% vs 3.92%), so the shares are about the same. Outcomes are not: each group has 10 no-change examinations on the list, but that is 10 of B's 307 no-change returns (3.3%) and 10 of A's 598 (1.7%). The list also finds 13% of B's changes and 25% of A's.
+# MAGIC
+# MAGIC **Why, as far as the data shows.** `synthetic_group` was never a feature. The medians of the features the model uses are close between the groups (for example, AGI 63,400 vs 62,160 and wages 57,430 vs 54,120), and so are their score distributions (medians 0.34 vs 0.37). B's change rate is a little lower (8.9% vs 9.8%). The model ranks B's returns as often as A's, but for B the amounts it learned from separate change from no change less well. This comparison cannot tell Harbor *why*. With only 14 B returns on the list, a difference of 4 against 8 expected changes could also be chance. Before using the list, Harbor should review the 10 B no-change selections and watch the groups' precision over the coming year.
 
 # COMMAND ----------
 
@@ -604,4 +671,83 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
+# DBTITLE 1,6. Findings: trained model or prompting for the two tasks
+# MAGIC %md
+# MAGIC ### 6. Two tasks: trained model or prompting
+# MAGIC
+# MAGIC *Draft for you to rewrite in your own words. The challenge says these reasons must be yours, and the trainer may ask you to explain one aloud.*
+# MAGIC
+# MAGIC For each task I asked the same three questions: what labelled examples Harbor has, what each approach costs to build and run, and what harm a wrong output does. Then I named who catches a wrong output.
+# MAGIC
+# MAGIC | | Cover-sheet summary | Letters about paying over time |
+# MAGIC |---|---|---|
+# MAGIC | Labelled data Harbor has | None. No past summaries are marked good or bad. | 6,000 past letters, each marked with the team that answered it (one of 3). |
+# MAGIC | Choice | **Prompting** a governed language model, used only to draft | **Trained model** (a text classifier with 3 classes) |
+# MAGIC | Cost to build | Low: a prompt, plus a small set of cases examiners review once. Training would first need a labelled set of summaries, which takes examiner hours Harbor doesn't have. | Low: the labels already exist. A simple model such as TF-IDF with logistic regression trains in minutes. |
+# MAGIC | Cost to run | A short model call for each case. | Close to zero for about 40 letters a week. Prompting would pay for a model call on every letter and could answer differently on two runs of the same letter. |
+# MAGIC | Harm of a wrong output | **High, and it can go unnoticed.** A summary can misstate an amount, leave out a fact, or read like a finding about the taxpayer (rule 8). Once it sits on the cover sheet, it shapes how the case is read. | **Low and recoverable.** The letter waits until the wrong team forwards it. It causes a delay. Nothing is lost and no decision is made. |
+# MAGIC | Who checks | **The examiner assigned to the case**, who reads the full file. They correct the draft and approve it before it goes on the cover sheet. The group lead spot-checks a sample. | **The mail room** routes by hand any letter the model is unsure about. **The receiving team** forwards a misrouted letter and records the correct team. The mail-room lead reviews the misroute rate each month. |
+# MAGIC
+# MAGIC **Cover-sheet summary: prompting.** Without labelled summaries, there is nothing to train a summarizer on or to measure it against. Building those labels would take examiner time that is already full. Prompting needs no labels. Because a wrong summary can mislead the case, the model only writes a draft that the examiner owns. The prompt uses only the case's own fields: no name, no address, and no `filer_zip` (rule 2). It must state amounts as they appear in the file and must not judge the taxpayer. Following the course's data-handling rules, it runs only on a model hosted inside the governed workspace, never on a public tool, and no credentials go into the prompt. Each edited and approved summary becomes a labelled example. If enough of them build up, Harbor can revisit a trained model later.
+# MAGIC
+# MAGIC **Letters to one of three teams: trained model.** Harbor already has the hard part, 6,000 labelled letters. With those labels, a trained classifier is cheap to build and run, gives the same answer for the same letter, and can be measured before use. I would measure it the way the list was measured: train on older letters and judge on the latest period. Then I would compare accuracy with always sending letters to the busiest team and report a confusion table for the 3 teams. A wrong team only delays a letter, so the model can route most letters automatically. Letters with low confidence go to the mail room. Before trusting the labels, check that each team has enough letters, and retrain if a team's remit changes. A label records the team that *answered* the letter, so it already reflects any forwarding.
+# MAGIC
+# MAGIC **What I could not check.** I didn't see the letters or any cover sheets. Each team's share of the 6,000 letters, the classifier's accuracy and the quality of a drafted summary are still unmeasured.
+
+# COMMAND ----------
+
+# DBTITLE 1,6. Record the technique choices and check the report
 # Your work here.
+# ── 6a. Record the two technique choices (outcome 6) as a small export beside the report ──
+import re
+import pandas as pd
+from pathlib import Path
+
+# Same folder the setup cell uses; found from the notebook path, so no path is typed.
+notebook_path = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+task_root = Path("/Workspace" + notebook_path).parent
+OUTPUTS = task_root / "outputs"
+OUTPUTS.mkdir(exist_ok=True)
+
+technique_choices = pd.DataFrame([
+    {"task": "cover-sheet summary",
+     "choice": "prompting (draft only)",
+     "labelled_data": "none: no past summaries marked good or bad",
+     "build_cost": "low: a prompt and a small set of cases reviewed once; training would first need labelled summaries",
+     "run_cost": "one short call to a workspace-hosted model per case",
+     "harm_if_wrong": "high, easy to miss: wrong amount, missing fact, or wording that reads like a finding",
+     "who_checks": "examiner assigned to the case approves every draft; group lead spot-checks a sample"},
+    {"task": "letters about paying over time -> one of 3 teams",
+     "choice": "trained model (3-class text classifier)",
+     "labelled_data": "6,000 past letters marked with the team that answered each",
+     "build_cost": "low: labels exist; e.g. TF-IDF + logistic regression, judged on the latest period",
+     "run_cost": "near zero for about 40 letters a week",
+     "harm_if_wrong": "low, recoverable: letter delayed until the wrong team forwards it",
+     "who_checks": "mail room routes low-confidence letters by hand; receiving team logs misroutes; mail-room lead reviews monthly"},
+])
+technique_choices.to_csv(OUTPUTS / "technique_choices.csv", index=False)
+assert len(pd.read_csv(OUTPUTS / "technique_choices.csv")) == 2
+print(f"Wrote {OUTPUTS / 'technique_choices.csv'}: 2 rows")
+display(technique_choices)
+
+# ── 6b. Check the report and the required exports before committing ──
+report = (task_root / "SUBMISSION.md").read_text(encoding="utf-8")
+
+def section_body(text, heading):
+    """Text under a '### heading' up to the next heading of level 2 or 3."""
+    m = re.search(rf"^### {re.escape(heading)}\s*$(.*?)(?=^#{{2,3}} |\Z)", text, flags=re.M | re.S)
+    return m.group(1).strip() if m else ""
+
+for heading in ("The cover-sheet summary", "Letters about paying over time, sent to one of three teams"):
+    body = section_body(report, heading)
+    filled = len(re.sub(r"<!--.*?-->", "", body, flags=re.S).strip()) > 0
+    print(f"SUBMISSION.md '{heading}': {'filled' if filled else 'EMPTY'}"
+          + (" (still marked DRAFT: rewrite in your own words)" if "DRAFT" in body else ""))
+    assert filled, f"Write the '{heading}' section in SUBMISSION.md"
+
+required_exports = ["runs.csv", "holdout_predictions.csv", "new_returns_list.csv"]
+export_check = pd.DataFrame([{"file": f"outputs/{f}", "exists": (OUTPUTS / f).is_file(),
+                              "rows": len(pd.read_csv(OUTPUTS / f)) if (OUTPUTS / f).is_file() else None}
+                             for f in required_exports])
+display(export_check)
+assert export_check["exists"].all(), "A required export is missing: rerun sections 3 and 4"
